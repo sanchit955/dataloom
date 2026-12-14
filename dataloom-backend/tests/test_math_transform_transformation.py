@@ -297,3 +297,54 @@ class TestPipelineAndHttpLifecycle:
         df = pd.DataFrame({"val": pd.Series([-9223372036854775808, 10], dtype="int64")})
         with pytest.raises(TransformationError, match="INT64_MIN"):
             math_transform(df, column="val", func="abs")
+
+
+class TestAbsSmallIntegerMinimum:
+    """abs() of a small signed integer dtype's minimum must not stay negative."""
+
+    @pytest.mark.parametrize(
+        ("dtype", "minimum"),
+        [("int8", -128), ("int16", -32768), ("int32", -2147483648)],
+    )
+    def test_abs_small_int_min_widens(self, dtype, minimum):
+        df = pd.DataFrame({"val": pd.Series([minimum, -5], dtype=dtype)})
+        result = math_transform(df, column="val", func="abs")
+        assert result["val"].tolist() == [-minimum, 5]
+        assert result["val"].dtype == "int64"
+
+    def test_abs_nullable_small_int_min_widens_and_keeps_na(self):
+        df = pd.DataFrame({"val": pd.Series([-2147483648, None], dtype="Int32")})
+        result = math_transform(df, column="val", func="abs")
+        assert result["val"].iloc[0] == 2147483648
+        assert pd.isna(result["val"].iloc[1])
+        assert result["val"].dtype == "Int64"
+
+    def test_abs_small_int_without_minimum_keeps_dtype(self):
+        df = pd.DataFrame({"val": pd.Series([-5, 5], dtype="int32")})
+        result = math_transform(df, column="val", func="abs")
+        assert result["val"].tolist() == [5, 5]
+        assert result["val"].dtype == "int32"
+
+    def test_http_parquet_int32_abs_preview(self, client: TestClient, monkeypatch: pytest.MonkeyPatch):
+        """A Parquet upload keeps int32; abs preview must not return the minimum unchanged."""
+        monkeypatch.setattr("os.fsync", lambda fd: None)
+        buffer = io.BytesIO()
+        pd.DataFrame({"val": pd.Series([-2147483648, -5], dtype="int32")}).to_parquet(buffer, index=False)
+        buffer.seek(0)
+        files = {"file": ("math.parquet", buffer, "application/vnd.apache.parquet")}
+        data = {"projectName": "Math Parquet", "projectDescription": "int32 abs test"}
+        upload_resp = client.post("/projects/upload", files=files, data=data)
+        assert upload_resp.status_code == 200
+        project_id = upload_resp.json()["project_id"]
+
+        preview_resp = client.post(
+            f"/projects/{project_id}/transform",
+            params={"preview": "true"},
+            json={
+                "operation_type": "mathTransform",
+                "math_transform_params": {"column": "val", "func": "abs"},
+            },
+        )
+        assert preview_resp.status_code == 200
+        val_idx = preview_resp.json()["columns"].index("val")
+        assert [row[val_idx] for row in preview_resp.json()["rows"]] == [2147483648, 5]

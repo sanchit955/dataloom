@@ -659,12 +659,22 @@ def math_transform(
                 f"Function 'exp' caused numerical overflow on column '{column}'. Values exceed maximum float limit."
             )
     elif func_str == "abs":
-        if pd.api.types.is_integer_dtype(series_numeric) and (series_numeric == -9223372036854775808).any():
-            raise TransformationError(
-                f"Cannot compute 'abs' on column '{column}': contains -9223372036854775808 (INT64_MIN), "
-                "which overflows 64-bit signed integer limits."
-            )
         computed = series_numeric.abs()
+        if pd.api.types.is_integer_dtype(series_numeric) and series_numeric.dtype.kind == "i":
+            # The absolute value of a signed dtype's minimum does not fit back
+            # into that dtype, so pandas silently returns the minimum itself
+            # (abs(-128) on int8 stays -128). Widen smaller dtypes to 64-bit
+            # before taking abs; only the int64 minimum has nowhere to widen.
+            numpy_dtype = getattr(series_numeric.dtype, "numpy_dtype", series_numeric.dtype)
+            dtype_min = np.iinfo(numpy_dtype).min
+            if (series_numeric == dtype_min).any():
+                if dtype_min == -9223372036854775808:
+                    raise TransformationError(
+                        f"Cannot compute 'abs' on column '{column}': contains -9223372036854775808 (INT64_MIN), "
+                        "which overflows 64-bit signed integer limits."
+                    )
+                widened = "Int64" if not isinstance(series_numeric.dtype, np.dtype) else "int64"
+                computed = series_numeric.astype(widened).abs()
     else:
         raise TransformationError(f"Unknown math function: '{func}'. Supported functions: {sorted(valid_funcs)}")
 
